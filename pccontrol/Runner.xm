@@ -58,7 +58,7 @@ void zxRunnerRegister(const char *secret, CFWriteStreamRef stream)
 
     // Port 6000 listens on every interface so ZXTouch can be driven over Wi-Fi.
     // The runner is always local, so a registration from anywhere else is not it.
-    if (!zxSocketClientIsLoopback(stream)) {
+    if (!stream || !zxSocketClientIsLoopback(stream)) {
         zxAppendRuntimeLog(@"ZXTouch: ignored a runner registration from a non-local connection.");
         return;
     }
@@ -71,27 +71,53 @@ void zxRunnerRegister(const char *secret, CFWriteStreamRef stream)
         return;
     }
 
+    CFWriteStreamRef previousStream = NULL;
     NSArray<ZXRunnerJob *> *orphaned = nil;
+    BOOL registered = NO;
+
+    // Coordinate replacement with outgoing sends (lock order: gRunnerWriteLock
+    // -> gRunnerLock) so an in-flight RUN cannot be sent to a retired runner
+    // after its jobs are marked failed, and close the replaced runner so it
+    // terminates any abandoned child process groups.
+    [gRunnerWriteLock lock];
     [gRunnerLock lock];
-    if (gRunnerStream != NULL && gRunnerStream != stream) {
-        orphaned = gRunnerJobs.allValues;
-        for (ZXRunnerJob *job in orphaned) {
-            if (!job.finished) {
-                job.status = -1;
-                if (job.capture) {
-                    job.captureStatus = ZX_SHELL_STATUS_RUNNER_ERROR;
-                    job.errorMessage = @"zxtouch-runner reconnected while running command";
+    if (zxSocketClientIsOpen(stream)) {
+        if (gRunnerStream != stream) {
+            previousStream = gRunnerStream;
+            gRunnerStream = (CFWriteStreamRef)CFRetain(stream);
+            gRunnerSupportsCapture = NO;
+            if (previousStream) {
+                orphaned = gRunnerJobs.allValues;
+                for (ZXRunnerJob *job in orphaned) {
+                    if (!job.finished) {
+                        job.status = -1;
+                        if (job.capture) {
+                            job.captureStatus = ZX_SHELL_STATUS_RUNNER_ERROR;
+                            job.errorMessage = @"zxtouch-runner reconnected while running command";
+                        }
+                        job.finished = YES;
+                    }
                 }
-                job.finished = YES;
             }
         }
+        registered = YES;
     }
-    gRunnerStream = stream;
-    gRunnerSupportsCapture = NO;
     [gRunnerLock unlock];
 
-    for (ZXRunnerJob *job in orphaned) dispatch_semaphore_signal(job.signal);
-    NSLog(@"com.zjx.springboard: zxtouch-runner connected.");
+    if (previousStream) {
+        zxSocketCloseClient(previousStream);
+    }
+    [gRunnerWriteLock unlock];
+
+    if (previousStream) {
+        CFRelease(previousStream);
+    }
+    for (ZXRunnerJob *job in orphaned) {
+        dispatch_semaphore_signal(job.signal);
+    }
+    if (registered) {
+        NSLog(@"com.zjx.springboard: zxtouch-runner connected.");
+    }
 }
 
 static NSData *zxDecodeOptionalBase64(NSString *encoded, BOOL *ok)
@@ -250,8 +276,10 @@ void zxRunnerStreamClosed(CFWriteStreamRef stream)
     zxRunnerInit();
 
     NSArray<ZXRunnerJob *> *orphaned = nil;
+    CFWriteStreamRef closedStream = NULL;
     [gRunnerLock lock];
     if (stream && stream == gRunnerStream) {
+        closedStream = gRunnerStream;
         gRunnerStream = NULL;
         gRunnerSupportsCapture = NO;
         orphaned = gRunnerJobs.allValues;
@@ -267,6 +295,10 @@ void zxRunnerStreamClosed(CFWriteStreamRef stream)
         }
     }
     [gRunnerLock unlock];
+
+    if (closedStream) {
+        CFRelease(closedStream);
+    }
 
     // The runner kills its children when it loses us. Release anyone waiting
     // rather than leaving a script thread blocked forever.
@@ -298,7 +330,7 @@ int zxRunnerRunCommand(const char *command, pid_t *processGroup, volatile sig_at
     job.signal = dispatch_semaphore_create(0);
 
     [gRunnerLock lock];
-    CFWriteStreamRef stream = gRunnerStream;
+    CFWriteStreamRef stream = gRunnerStream ? (CFWriteStreamRef)CFRetain(gRunnerStream) : NULL;
     long long jobId = ++gRunnerNextJob;
     if (stream) gRunnerJobs[@(jobId)] = job;
     [gRunnerLock unlock];
@@ -309,6 +341,7 @@ int zxRunnerRunCommand(const char *command, pid_t *processGroup, volatile sig_at
         [gRunnerLock lock];
         [gRunnerJobs removeObjectForKey:@(jobId)];
         [gRunnerLock unlock];
+        CFRelease(stream);
         return -1;
     }
 
@@ -324,7 +357,10 @@ int zxRunnerRunCommand(const char *command, pid_t *processGroup, volatile sig_at
         [gRunnerLock unlock];
 
         if (processGroup) *processGroup = finished ? 0 : pid;
-        if (finished) return status;
+        if (finished) {
+            CFRelease(stream);
+            return status;
+        }
 
         // ScriptPlayer's stop sets cancelRequested and also tries kill() itself,
         // which a sandboxed SpringBoard may not be allowed to do to a process
@@ -368,14 +404,14 @@ BOOL zxRunnerRunCommandWithOutput(const char *command,
     // Right after registration, 41CAPS;;capture_v1 arrives on the next line.
     // Give it a brief window so a newly connected runner isn't misclassified as legacy.
     NSDate *capsDeadline = [NSDate dateWithTimeIntervalSinceNow:0.3];
-    CFWriteStreamRef stream = NULL;
+    BOOL hasRunner = NO;
     BOOL supportsCapture = NO;
     for (;;) {
         [gRunnerLock lock];
-        stream = gRunnerStream;
+        hasRunner = (gRunnerStream != NULL);
         supportsCapture = gRunnerSupportsCapture;
         [gRunnerLock unlock];
-        if (!stream) return NO;
+        if (!hasRunner) return NO;
         if (supportsCapture || [capsDeadline timeIntervalSinceNow] <= 0) break;
         usleep(20 * 1000);
     }
@@ -394,13 +430,12 @@ BOOL zxRunnerRunCommandWithOutput(const char *command,
     job.captureStatus = ZX_SHELL_STATUS_RUNNER_ERROR;
 
     long long jobId = 0;
+    CFWriteStreamRef stream = NULL;
     [gRunnerLock lock];
-    stream = gRunnerStream;
-    if (stream && gRunnerSupportsCapture) {
+    if (gRunnerStream && gRunnerSupportsCapture) {
+        stream = (CFWriteStreamRef)CFRetain(gRunnerStream);
         jobId = ++gRunnerNextJob;
         gRunnerJobs[@(jobId)] = job;
-    } else {
-        stream = NULL;
     }
     [gRunnerLock unlock];
     if (!stream) return NO;
@@ -412,6 +447,7 @@ BOOL zxRunnerRunCommandWithOutput(const char *command,
         [gRunnerLock lock];
         [gRunnerJobs removeObjectForKey:@(jobId)];
         [gRunnerLock unlock];
+        CFRelease(stream);
         result->status = ZX_SHELL_STATUS_RUNNER_ERROR;
         result->exitCode = -1;
         snprintf(result->errorMessage, sizeof(result->errorMessage),
@@ -439,6 +475,7 @@ BOOL zxRunnerRunCommandWithOutput(const char *command,
         [gRunnerLock unlock];
 
         if (finished) {
+            CFRelease(stream);
             result->status = capStatus;
             result->exitCode = (capStatus == ZX_SHELL_STATUS_OK) ? exitCode : -1;
             result->stdoutBytes = zxCopyNSDataBytes(outData, &result->stdoutLength);
@@ -457,6 +494,7 @@ BOOL zxRunnerRunCommandWithOutput(const char *command,
             [gRunnerLock lock];
             [gRunnerJobs removeObjectForKey:@(jobId)];
             [gRunnerLock unlock];
+            CFRelease(stream);
             result->status = ZX_SHELL_STATUS_CANCELLED;
             result->exitCode = -1;
             snprintf(result->errorMessage, sizeof(result->errorMessage), "Shell command cancelled");
@@ -471,6 +509,7 @@ BOOL zxRunnerRunCommandWithOutput(const char *command,
             [gRunnerLock lock];
             [gRunnerJobs removeObjectForKey:@(jobId)];
             [gRunnerLock unlock];
+            CFRelease(stream);
             result->status = ZX_SHELL_STATUS_TIMEOUT;
             result->exitCode = -1;
             snprintf(result->errorMessage, sizeof(result->errorMessage), "Shell command timed out");
